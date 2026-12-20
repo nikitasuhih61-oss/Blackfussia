@@ -3,8 +3,11 @@ import secrets
 import logging
 import os
 import asyncio
-from datetime import datetime, timedelta
+import threading
+from datetime import datetime
 from io import BytesIO
+
+from flask import Flask
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
@@ -51,7 +54,8 @@ def init_db():
             daily_ts INTEGER DEFAULT 0,
             referrer INTEGER DEFAULT 0,
             ref_count INTEGER DEFAULT 0,
-            buys INTEGER DEFAULT 0
+            buys INTEGER DEFAULT 0,
+            expires INTEGER DEFAULT 0
         )""")
         conn.commit()
 
@@ -76,8 +80,7 @@ def get_user(uid, username=""):
 def upd(uid, **kw):
     with db() as conn:
         sets = ", ".join(f"{k}=?" for k in kw)
-        conn.execute(f"UPDATE users SET {sets} WHERE uid=?",
-                     (*kw.values(), uid))
+        conn.execute(f"UPDATE users SET {sets} WHERE uid=?", (*kw.values(), uid))
         conn.commit()
 
 def all_users():
@@ -138,7 +141,7 @@ def kb_admin():
         [InlineKeyboardButton("⬅️ В меню", callback_data="menu")],
     ])
 
-# ===== ГЕНЕРАЦИЯ КЛЮЧЕЙ =====
+# ===== КЛЮЧИ И ЛОАДЕР =====
 def gen_key(code):
     r1 = secrets.token_hex(2).upper()
     r2 = secrets.token_hex(2).upper()
@@ -149,7 +152,6 @@ def days_left(ts):
         return None
     return max(0, int((ts - datetime.now().timestamp()) // 86400))
 
-# ===== ЛОАДЕР =====
 def build_loader(user):
     key = user["key"] or "нет ключа"
     plan = user["plan"] or "не активен"
@@ -188,12 +190,11 @@ def build_loader(user):
 =====================================
 """
 
-# ===== ХЕНДЛЕРЫ =====
+# ===== ХЕНДЛЕРЫ БОТА =====
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     get_user(u.id, u.username or u.first_name or "")
 
-    # Рефералка
     if ctx.args and ctx.args[0].startswith("ref_"):
         try:
             ref_id = int(ctx.args[0][4:])
@@ -261,10 +262,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("⬅️ Назад", callback_data="shop")],
         ])
 
-        text = (
-            f"<b>{plan['name']}</b>\n"
-            f"Цена: <b>{price} ₽</b>\n"
-        )
+        text = f"<b>{plan['name']}</b>\nЦена: <b>{price} ₽</b>\n"
         if user["promo"]:
             text += f"Скидка: <b>-{user['promo']}%</b>\n"
         text += f"\nТвой баланс: <b>{user['balance']} ₽</b>"
@@ -284,11 +282,16 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             return
 
         key = gen_key(code)
+        expires = 0
+        if plan["days"] > 0:
+            expires = int((datetime.now().timestamp()) + plan["days"] * 86400)
+
         upd(u.id,
             balance=user["balance"] - price,
             key=key,
             plan=plan["name"],
-            buys=user["buys"] + 1)
+            buys=user["buys"] + 1,
+            expires=expires)
 
         await q.edit_message_text(
             f"✅ <b>Оплачено!</b>\n\n"
@@ -300,7 +303,6 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             parse_mode="HTML"
         )
 
-        # Уведомление админу
         try:
             await ctx.bot.send_message(
                 ADMIN_ID,
@@ -318,8 +320,8 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data == "profile":
         dl = days_left(user.get("expires"))
         exp_line = ""
-        if user["plan"] and user["plan"] != "НАВСЕГДА":
-            exp_line = f"\nОсталось: <b>{dl} дн.</b>" if dl is not None else ""
+        if user["plan"] and user["plan"] != "НАВСЕГДА" and dl is not None:
+            exp_line = f"\nОсталось: <b>{dl} дн.</b>"
 
         await q.edit_message_text(
             f"<b>👤 Профиль</b>\n\n"
@@ -417,7 +419,6 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # ===== АДМИНКА =====
     if data == "admin" and u.id == ADMIN_ID:
         await q.edit_message_text(
             "🔐 <b>Админ-панель</b>\n\nВыбери действие:",
@@ -467,8 +468,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if action == "broadcast":
             ctx.user_data["await_broadcast"] = True
             await q.edit_message_text(
-                "📢 <b>Рассылка</b>\n\n"
-                "Отправь текст сообщения следующим сообщением:",
+                "📢 <b>Рассылка</b>\n\nОтправь текст сообщения следующим сообщением:",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("⬅️ Назад", callback_data="admin")]
                 ]),
@@ -479,8 +479,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if action == "givebal":
             ctx.user_data["await_givebal"] = True
             await q.edit_message_text(
-                "💸 <b>Выдать баланс</b>\n\n"
-                "Отправь: <code>id сумма</code>\n"
+                "💸 <b>Выдать баланс</b>\n\nОтправь: <code>id сумма</code>\n"
                 "Например: <code>123456789 500</code>",
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("⬅️ Назад", callback_data="admin")]
@@ -492,8 +491,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         if action == "givekey":
             ctx.user_data["await_givekey"] = True
             await q.edit_message_text(
-                "🔑 <b>Выдать ключ</b>\n\n"
-                "Отправь: <code>id тариф</code>\n"
+                "🔑 <b>Выдать ключ</b>\n\nОтправь: <code>id тариф</code>\n"
                 "Тарифы: <code>3d, 7d, 30d, life</code>\n"
                 "Например: <code>123456789 7d</code>",
                 reply_markup=InlineKeyboardMarkup([
@@ -503,12 +501,10 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-# ===== ОБРАБОТКА ТЕКСТА =====
 async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     u = update.effective_user
     text = (update.message.text or "").strip()
 
-    # Админ-режимы
     if u.id == ADMIN_ID:
         if ctx.user_data.get("await_broadcast"):
             ctx.user_data["await_broadcast"] = False
@@ -535,8 +531,7 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 us = get_user(uid)
                 upd(uid, balance=us["balance"] + amt)
                 await update.message.reply_text(
-                    f"✅ +{amt} ₽ → <code>{uid}</code>",
-                    parse_mode="HTML"
+                    f"✅ +{amt} ₽ → <code>{uid}</code>", parse_mode="HTML"
                 )
                 try:
                     await ctx.bot.send_message(
@@ -574,7 +569,6 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 await update.message.reply_text("❌ Формат: id тариф (3d, 7d, 30d, life)")
             return
 
-    # Промокод
     if ctx.user_data.get("await_promo"):
         ctx.user_data["await_promo"] = False
         code = text.upper()
@@ -587,8 +581,7 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             )
         else:
             await update.message.reply_text(
-                "❌ Неверный промокод",
-                reply_markup=kb_main()
+                "❌ Неверный промокод", reply_markup=kb_main()
             )
         return
 
@@ -597,7 +590,6 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         reply_markup=kb_main()
     )
 
-# ===== КОМАНДЫ АДМИНА =====
 async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
         return
@@ -609,17 +601,33 @@ async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"<b>EXER HACK — помощь</b>\n\n"
-        f"/start — главное меню\n\n"
+        f"<b>EXER HACK — помощь</b>\n\n/start — главное меню\n\n"
         f"По вопросам: @{BOT_USERNAME}",
         parse_mode="HTML"
     )
 
+# ===== FLASK ДЛЯ RENDER WEB SERVICE =====
+flask_app = Flask(__name__)
+
+@flask_app.route("/")
+@flask_app.route("/health")
+def health():
+    return "OK", 200
+
+def run_flask():
+    port = int(os.environ.get("PORT", 10000))
+    flask_app.run(host="0.0.0.0", port=port, use_reloader=False, threaded=True)
+
 # ===== ЗАПУСК =====
 def main():
     init_db()
-    app = Application.builder().token(TOKEN).build()
 
+    # Flask в фоне, чтобы Render сразу увидел порт
+    t = threading.Thread(target=run_flask, daemon=True)
+    t.start()
+
+    # Бот в основном потоке (как требует PTB polling)
+    app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("help", help_cmd))
