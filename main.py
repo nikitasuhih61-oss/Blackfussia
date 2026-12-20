@@ -35,9 +35,9 @@ logging.basicConfig(
     format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-# ===== БАЗА =====
+# ===== БАЗА ДАННЫХ =====
 def db():
-    conn = sqlite3.connect("shop.db")
+    conn = sqlite3.connect("shop.db", check_same_thread=False)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -95,8 +95,8 @@ def stats():
     return total, buyers, keys
 
 # ===== КЛАВИАТУРЫ =====
-def kb_main():
-    return InlineKeyboardMarkup([
+def kb_main(uid=None):
+    rows = [
         [InlineKeyboardButton("🛒 Магазин", callback_data="shop"),
          InlineKeyboardButton("👤 Профиль", callback_data="profile")],
         [InlineKeyboardButton("💰 Пополнить", callback_data="topup"),
@@ -105,7 +105,10 @@ def kb_main():
          InlineKeyboardButton("⭐ Ежедневный бонус", callback_data="daily")],
         [InlineKeyboardButton("🤝 Рефералка", callback_data="ref"),
          InlineKeyboardButton("💬 Поддержка", callback_data="support")],
-    ])
+    ]
+    if uid == ADMIN_ID:
+        rows.append([InlineKeyboardButton("🔐 Админ-панель", callback_data="admin")])
+    return InlineKeyboardMarkup(rows)
 
 def kb_back():
     return InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ В меню", callback_data="menu")]])
@@ -220,7 +223,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         f"<b>EXER HACK</b> — магазин ключей Standoff 2\n\n"
         f"Привет, <b>{u.first_name}</b>! Выбирай действие:",
-        reply_markup=kb_main(),
+        reply_markup=kb_main(u.id),
         parse_mode="HTML"
     )
 
@@ -236,7 +239,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             f"<b>Главное меню</b>\n\n"
             f"Баланс: <b>{user['balance']} ₽</b>\n"
             f"Тариф: <b>{user['plan'] or 'не активен'}</b>",
-            reply_markup=kb_main(),
+            reply_markup=kb_main(u.id),
             parse_mode="HTML"
         )
         return
@@ -388,7 +391,8 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "ref":
-        link = f"https://t.me/{BOT_USERNAME}?start=ref_{u.id}"
+        bot_name = ctx.bot.username or BOT_USERNAME
+        link = f"https://t.me/{bot_name}?start=ref_{u.id}"
         await q.edit_message_text(
             f"<b>🤝 Реферальная программа</b>\n\n"
             f"Приглашай друзей и получай <b>+{REF_BONUS} ₽</b> за каждого!\n\n"
@@ -401,7 +405,8 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
     if data == "loader":
         content = build_loader(user)
-        await q.message.reply_document(
+        await ctx.bot.send_document(
+            chat_id=u.id,
             document=BytesIO(content.encode("utf-8")),
             filename="exer_loader.txt",
             caption="📥 <b>Файл лоадера</b>\nКлюч и инструкция внутри.",
@@ -412,7 +417,7 @@ async def cb(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if data == "support":
         await q.edit_message_text(
             "💬 <b>Поддержка</b>\n\n"
-            "По всем вопросам пиши: <b>@твой_ник</b>\n"
+            f"По всем вопросам пиши: <b>@{BOT_USERNAME}</b>\n"
             "Отвечаем в течение 5–10 минут.",
             reply_markup=kb_back(),
             parse_mode="HTML"
@@ -519,7 +524,7 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                     pass
             await update.message.reply_text(
                 f"✅ Рассылка отправлена: {sent}/{len(users)}",
-                reply_markup=kb_main()
+                reply_markup=kb_main(u.id)
             )
             return
 
@@ -576,18 +581,18 @@ async def msg_handler(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             upd(u.id, promo=PROMOS[code])
             await update.message.reply_text(
                 f"✅ Промокод применён: скидка <b>{PROMOS[code]}%</b>",
-                reply_markup=kb_main(),
+                reply_markup=kb_main(u.id),
                 parse_mode="HTML"
             )
         else:
             await update.message.reply_text(
-                "❌ Неверный промокод", reply_markup=kb_main()
+                "❌ Неверный промокод", reply_markup=kb_main(u.id)
             )
         return
 
     await update.message.reply_text(
         "Используй /start — откроется главное меню.",
-        reply_markup=kb_main()
+        reply_markup=kb_main(u.id)
     )
 
 async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -606,7 +611,7 @@ async def help_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         parse_mode="HTML"
     )
 
-# ===== FLASK ДЛЯ RENDER WEB SERVICE =====
+# ===== FLASK ДЛЯ RENDER =====
 flask_app = Flask(__name__)
 
 @flask_app.route("/")
@@ -614,19 +619,26 @@ flask_app = Flask(__name__)
 def health():
     return "OK", 200
 
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    flask_app.run(host="0.0.0.0", port=port, use_reloader=False, threaded=True)
-
 # ===== ЗАПУСК =====
 def main():
     init_db()
 
-    # Flask в фоне, чтобы Render сразу увидел порт
-    t = threading.Thread(target=run_flask, daemon=True)
-    t.start()
+    # Flask в фоновом потоке, чтобы Render видел открытый порт
+    def run_flask():
+        port = int(os.environ.get("PORT", 10000))
+        flask_app.run(host="0.0.0.0", port=port, use_reloader=False, threaded=True)
 
-    # Бот в основном потоке (как требует PTB polling)
+    threading.Thread(target=run_flask, daemon=True).start()
+
+    # ВАЖНО: создаём event loop вручную (фикс для Python 3.14)
+    try:
+        loop = asyncio.get_event_loop()
+        if loop.is_closed():
+            raise RuntimeError
+    except RuntimeError:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("admin", admin_cmd))
